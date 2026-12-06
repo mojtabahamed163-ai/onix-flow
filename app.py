@@ -6,19 +6,21 @@ import json
 import logging
 import os
 import re
+import uuid
 from contextlib import asynccontextmanager
-from email.utils import parseaddr
+from datetime import datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
 from google import genai
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from pydantic import BaseModel, Field
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("onix-flow")
@@ -77,9 +79,7 @@ def extract_text(payload: dict[str, Any]) -> str:
     body = payload.get("body", {}).get("data", "")
     if body and (mime == "text/plain" or not payload.get("parts")):
         return decode_body(body)
-    chunks = []
-    for part in payload.get("parts", []):
-        chunks.append(extract_text(part))
+    chunks = [extract_text(part) for part in payload.get("parts", [])]
     text = "\n".join(x for x in chunks if x)
     if not text and body:
         return html.unescape(re.sub(r"<[^>]+>", " ", decode_body(body)))
@@ -87,8 +87,7 @@ def extract_text(payload: dict[str, Any]) -> str:
 
 
 def clean_text(text: str, limit: int = 12000) -> str:
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:limit]
+    return re.sub(r"\s+", " ", text).strip()[:limit]
 
 
 def get_message(message_id: str) -> dict[str, Any]:
@@ -116,17 +115,12 @@ def classify_with_gemini(message: dict[str, Any]) -> dict[str, Any]:
     body = clean_text(extract_text(message.get("payload", {})))
     prompt = f"""أنت مساعد تنفيذي. حلل البريد التالي بالعربية وأعد JSON فقط بالمفاتيح:
 important (boolean), summary (string مختصر من 2-4 جمل), reason (string قصيرة).
-اعتبره مهماً إذا كان من عميل/عميلة حقيقي/ة أو يتطلب رداً أو إجراءً. اعتبره غير مهم إذا كان آلياً، إعلاناً، إشعاراً تسويقياً، فاتورة آلية، أو رسالة لا تتطلب تدخلاً.
+اعتبره مهماً إذا كان من عميل حقيقي أو يتطلب رداً أو إجراءً. اعتبره غير مهم إذا كان آلياً أو إعلاناً أو تسويقياً.
 
-From: {sender}
-Subject: {subject}
-Date: {date}
-Body: {body}
-"""
+From: {sender}\nSubject: {subject}\nDate: {date}\nBody: {body}"""
     client = genai.Client(api_key=env("GEMINI_API_KEY"))
     response = client.models.generate_content(model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), contents=prompt)
-    text = (response.text or "").strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (response.text or "").strip(), flags=re.IGNORECASE)
     try:
         result = json.loads(text)
     except json.JSONDecodeError:
@@ -139,23 +133,118 @@ Body: {body}
     }
 
 
+def personal_assistant_response(user_text: str) -> dict[str, Any]:
+    prompt = f"""أنت مساعد شخصي تنفيذي ذكي. تحدث بالعربية الفصحى الواضحة والمختصرة.
+أعد JSON فقط بهذه المفاتيح: reply, create_meeting, title, start, end, description.
+إذا طلب المالك إنشاء اجتماع أو رابط Google Meet فاجعل create_meeting=true.
+استخرج الوقت بصيغة ISO 8601 مع المنطقة الزمنية Africa/Khartoum إن وُجد.
+إذا لم يحدد وقتاً، اجعل start وend فارغين؛ سيضع النظام موعداً افتراضياً بعد ساعة لمدة ساعة.
+إذا لم يحدد عنواناً، استخدم "اجتماع Onix Flow". لا تخترع رابطاً.
+في غير ذلك اجعل create_meeting=false وأجب عن الرسالة مباشرة.
+
+رسالة المالك:
+{user_text[:6000]}"""
+    client = genai.Client(api_key=env("GEMINI_API_KEY"))
+    response = client.models.generate_content(model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), contents=prompt)
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (response.text or "").strip(), flags=re.IGNORECASE)
+    try:
+        result = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"reply": response.text.strip()[:4000], "create_meeting": False}
+    return {
+        "reply": str(result.get("reply", "حسناً، كيف يمكنني مساعدتك؟"))[:4000],
+        "create_meeting": bool(result.get("create_meeting")),
+        "title": str(result.get("title", "اجتماع Onix Flow"))[:250],
+        "start": str(result.get("start", "")),
+        "end": str(result.get("end", "")),
+        "description": str(result.get("description", ""))[:2000],
+    }
+
+
 async def send_whatsapp(text: str) -> None:
     version = os.getenv("META_GRAPH_API_VERSION", "v20.0")
-    phone_id = env("META_PHONE_NUMBER_ID")
-    token = env("META_ACCESS_TOKEN")
-    recipient = env("MY_PHONE_NUMBER")
-    url = f"https://graph.facebook.com/{version}/{phone_id}/messages"
+    url = f"https://graph.facebook.com/{version}/{env('META_PHONE_NUMBER_ID')}/messages"
     payload = {
         "messaging_product": "whatsapp",
-        "to": recipient,
+        "to": env("MY_PHONE_NUMBER"),
         "type": "text",
         "text": {"preview_url": False, "body": text[:4096]},
     }
     async with httpx.AsyncClient(timeout=30) as client:
-        response = await client.post(url, headers={"Authorization": f"Bearer {token}"}, json=payload)
+        response = await client.post(url, headers={"Authorization": f"Bearer {env('META_ACCESS_TOKEN')}"}, json=payload)
     if response.is_error:
         logger.error("WhatsApp API error %s: %s", response.status_code, response.text[:1000])
         response.raise_for_status()
+
+
+def create_meet_event(details: dict[str, Any]) -> dict[str, Any]:
+    tz = ZoneInfo("Africa/Khartoum")
+    now = datetime.now(tz).replace(second=0, microsecond=0)
+    start_value = details.get("start") or (now + timedelta(hours=1)).isoformat()
+    try:
+        start_dt = datetime.fromisoformat(start_value).astimezone(tz)
+    except ValueError:
+        start_dt = now + timedelta(hours=1)
+    end_value = details.get("end")
+    try:
+        end_dt = datetime.fromisoformat(end_value).astimezone(tz) if end_value else start_dt + timedelta(hours=1)
+    except ValueError:
+        end_dt = start_dt + timedelta(hours=1)
+    body: dict[str, Any] = {
+        "summary": details.get("title") or "اجتماع Onix Flow",
+        "description": details.get("description", ""),
+        "start": {"dateTime": start_dt.isoformat(), "timeZone": "Africa/Khartoum"},
+        "end": {"dateTime": end_dt.isoformat(), "timeZone": "Africa/Khartoum"},
+        "conferenceData": {"createRequest": {"requestId": uuid.uuid4().hex, "conferenceSolutionKey": {"type": "hangoutsMeet"}}},
+    }
+    return calendar_service().events().insert(
+        calendarId=os.getenv("GOOGLE_CALENDAR_ID", "primary"), body=body,
+        conferenceDataVersion=1, sendUpdates="all"
+    ).execute()
+
+
+def extract_meeting_link(event: dict[str, Any]) -> str:
+    for entry in event.get("conferenceData", {}).get("entryPoints", []):
+        if entry.get("entryPointType") == "video" and entry.get("uri"):
+            return entry["uri"]
+    return event.get("hangoutLink", "")
+
+
+async def process_incoming_whatsapp(payload: dict[str, Any]) -> None:
+    owner = re.sub(r"\D", "", env("MY_PHONE_NUMBER"))
+    try:
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                for message in change.get("value", {}).get("messages", []):
+                    if message.get("type") != "text":
+                        continue
+                    sender = re.sub(r"\D", "", message.get("from", ""))
+                    if not sender or sender != owner:
+                        logger.warning("Ignoring WhatsApp message from unauthorized sender")
+                        continue
+                    text = message.get("text", {}).get("body", "").strip()
+                    if not text:
+                        continue
+                    result = await asyncio.to_thread(personal_assistant_response, text)
+                    if result.get("create_meeting"):
+                        try:
+                            event = await asyncio.to_thread(create_meet_event, result)
+                            link = extract_meeting_link(event)
+                            start = event.get("start", {}).get("dateTime", "")
+                            reply = (
+                                "تم إنشاء الاجتماع بنجاح.\n\n"
+                                f"العنوان: {event.get('summary', result.get('title'))}\n"
+                                f"الوقت: {start} (Africa/Khartoum)\n"
+                                f"رابط Google Meet: {link or 'سيظهر في تقويم Google قريباً'}"
+                            )
+                        except Exception:
+                            logger.exception("Failed to create Google Meet event")
+                            reply = "تعذر إنشاء اجتماع Google Meet حالياً. تحقق من صلاحيات Google Calendar ثم حاول مجدداً."
+                    else:
+                        reply = result["reply"]
+                    await send_whatsapp(reply)
+    except Exception:
+        logger.exception("Failed to process WhatsApp webhook payload")
 
 
 async def process_unread_mail() -> None:
@@ -165,20 +254,17 @@ async def process_unread_mail() -> None:
             return
         logger.info("Found %s unread primary message(s)", len(messages))
         for item in messages:
-            message_id = item["id"]
             try:
-                message = await asyncio.to_thread(get_message, message_id)
+                message = await asyncio.to_thread(get_message, item["id"])
                 result = await asyncio.to_thread(classify_with_gemini, message)
                 headers = message.get("payload", {}).get("headers", [])
-                sender = header(headers, "From")
-                subject = header(headers, "Subject")
                 if result["important"]:
                     await send_whatsapp(
-                        f"📧 بريد مهم جديد\n\nمن: {sender}\nالموضوع: {subject}\n\n{result['summary']}"
+                        f"📧 بريد مهم جديد\n\nمن: {header(headers, 'From')}\nالموضوع: {header(headers, 'Subject')}\n\n{result['summary']}"
                     )
-                await asyncio.to_thread(mark_read, message_id)
+                await asyncio.to_thread(mark_read, item["id"])
             except Exception:
-                logger.exception("Failed to process Gmail message %s; leaving it unread for retry", message_id)
+                logger.exception("Failed to process Gmail message %s; leaving it unread for retry", item["id"])
     except HttpError:
         logger.exception("Gmail API error during polling")
     except Exception:
@@ -203,13 +289,13 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Onix Flow", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Onix Flow", version="1.1.0", lifespan=lifespan)
 
 
 class CalendarEvent(BaseModel):
     summary: str = Field(min_length=1, max_length=250)
-    start: str = Field(description="ISO-8601 datetime, e.g. 2026-12-10T10:00:00+03:00")
-    end: str = Field(description="ISO-8601 datetime, e.g. 2026-12-10T11:00:00+03:00")
+    start: str
+    end: str
     description: str = ""
     attendees: list[str] = []
 
@@ -225,13 +311,7 @@ async def list_calendar_events(
     time_max: str | None = Query(None, description="ISO-8601 end time"),
 ) -> dict[str, Any]:
     service = await asyncio.to_thread(calendar_service)
-    params: dict[str, Any] = {
-        "calendarId": os.getenv("GOOGLE_CALENDAR_ID", "primary"),
-        "singleEvents": True,
-        "orderBy": "startTime",
-        "maxResults": 50,
-        "timeZone": "Asia/Riyadh",
-    }
+    params: dict[str, Any] = {"calendarId": os.getenv("GOOGLE_CALENDAR_ID", "primary"), "singleEvents": True, "orderBy": "startTime", "maxResults": 50, "timeZone": "Asia/Riyadh"}
     if time_min:
         params["timeMin"] = time_min
     if time_max:
@@ -242,20 +322,15 @@ async def list_calendar_events(
 
 @app.post("/calendar/events")
 async def create_calendar_event(event: CalendarEvent) -> dict[str, Any]:
-    calendar_id = os.getenv("GOOGLE_CALENDAR_ID", "primary")
     body: dict[str, Any] = {
-        "summary": event.summary,
-        "description": event.description,
+        "summary": event.summary, "description": event.description,
         "start": {"dateTime": event.start, "timeZone": "Asia/Riyadh"},
         "end": {"dateTime": event.end, "timeZone": "Asia/Riyadh"},
     }
     if event.attendees:
         body["attendees"] = [{"email": email} for email in event.attendees]
     service = await asyncio.to_thread(calendar_service)
-    result = await asyncio.to_thread(
-        lambda: service.events().insert(calendarId=calendar_id, body=body, sendUpdates="all").execute()
-    )
-    return result
+    return await asyncio.to_thread(lambda: service.events().insert(calendarId=os.getenv("GOOGLE_CALENDAR_ID", "primary"), body=body, sendUpdates="all").execute())
 
 
 @app.get("/webhook", response_class=PlainTextResponse)
@@ -270,9 +345,7 @@ async def verify_webhook(
 
 
 @app.post("/webhook")
-async def receive_webhook(request: Request) -> dict[str, bool]:
-    # Incoming WhatsApp events are accepted for Meta webhook compatibility.
-    # Notifications from Gmail are sent as ordinary text messages.
+async def receive_webhook(request: Request, background_tasks: BackgroundTasks) -> dict[str, bool]:
     payload = await request.json()
-    logger.info("Received WhatsApp webhook event: %s", json.dumps(payload)[:1000])
+    background_tasks.add_task(process_incoming_whatsapp, payload)
     return {"ok": True}
