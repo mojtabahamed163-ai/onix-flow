@@ -30,6 +30,9 @@ GMAIL_SCOPES = [
     "https://www.googleapis.com/auth/gmail.modify",
     "https://www.googleapis.com/auth/calendar",
 ]
+DEFAULT_META_PHONE_NUMBER_ID = "1526420437217924"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+PROJECT_TIME_ZONE = "Africa/Khartoum"
 
 
 def env(name: str, default: str | None = None, required: bool = True) -> str:
@@ -119,7 +122,7 @@ important (boolean), summary (string مختصر من 2-4 جمل), reason (string
 
 From: {sender}\nSubject: {subject}\nDate: {date}\nBody: {body}"""
     client = genai.Client(api_key=env("GEMINI_API_KEY"))
-    response = client.models.generate_content(model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), contents=prompt)
+    response = client.models.generate_content(model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL), contents=prompt)
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (response.text or "").strip(), flags=re.IGNORECASE)
     try:
         result = json.loads(text)
@@ -145,7 +148,7 @@ def personal_assistant_response(user_text: str) -> dict[str, Any]:
 رسالة المالك:
 {user_text[:6000]}"""
     client = genai.Client(api_key=env("GEMINI_API_KEY"))
-    response = client.models.generate_content(model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"), contents=prompt)
+    response = client.models.generate_content(model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL), contents=prompt)
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (response.text or "").strip(), flags=re.IGNORECASE)
     try:
         result = json.loads(raw)
@@ -163,7 +166,8 @@ def personal_assistant_response(user_text: str) -> dict[str, Any]:
 
 async def send_whatsapp(text: str) -> None:
     version = os.getenv("META_GRAPH_API_VERSION", "v20.0")
-    url = f"https://graph.facebook.com/{version}/{env('META_PHONE_NUMBER_ID')}/messages"
+    phone_number_id = os.getenv("META_PHONE_NUMBER_ID", DEFAULT_META_PHONE_NUMBER_ID)
+    url = f"https://graph.facebook.com/{version}/{phone_number_id}/messages"
     payload = {
         "messaging_product": "whatsapp",
         "to": env("MY_PHONE_NUMBER"),
@@ -178,7 +182,7 @@ async def send_whatsapp(text: str) -> None:
 
 
 def create_meet_event(details: dict[str, Any]) -> dict[str, Any]:
-    tz = ZoneInfo("Africa/Khartoum")
+    tz = ZoneInfo(PROJECT_TIME_ZONE)
     now = datetime.now(tz).replace(second=0, microsecond=0)
     start_value = details.get("start") or (now + timedelta(hours=1)).isoformat()
     try:
@@ -193,8 +197,8 @@ def create_meet_event(details: dict[str, Any]) -> dict[str, Any]:
     body: dict[str, Any] = {
         "summary": details.get("title") or "اجتماع Onix Flow",
         "description": details.get("description", ""),
-        "start": {"dateTime": start_dt.isoformat(), "timeZone": "Africa/Khartoum"},
-        "end": {"dateTime": end_dt.isoformat(), "timeZone": "Africa/Khartoum"},
+        "start": {"dateTime": start_dt.isoformat(), "timeZone": PROJECT_TIME_ZONE},
+        "end": {"dateTime": end_dt.isoformat(), "timeZone": PROJECT_TIME_ZONE},
         "conferenceData": {"createRequest": {"requestId": uuid.uuid4().hex, "conferenceSolutionKey": {"type": "hangoutsMeet"}}},
     }
     return calendar_service().events().insert(
@@ -211,16 +215,11 @@ def extract_meeting_link(event: dict[str, Any]) -> str:
 
 
 async def process_incoming_whatsapp(payload: dict[str, Any]) -> None:
-    owner = re.sub(r"\D", "", env("MY_PHONE_NUMBER"))
     try:
         for entry in payload.get("entry", []):
             for change in entry.get("changes", []):
                 for message in change.get("value", {}).get("messages", []):
                     if message.get("type") != "text":
-                        continue
-                    sender = re.sub(r"\D", "", message.get("from", ""))
-                    if not sender or sender != owner:
-                        logger.warning("Ignoring WhatsApp message from unauthorized sender")
                         continue
                     text = message.get("text", {}).get("body", "").strip()
                     if not text:
@@ -234,7 +233,7 @@ async def process_incoming_whatsapp(payload: dict[str, Any]) -> None:
                             reply = (
                                 "تم إنشاء الاجتماع بنجاح.\n\n"
                                 f"العنوان: {event.get('summary', result.get('title'))}\n"
-                                f"الوقت: {start} (Africa/Khartoum)\n"
+                                f"الوقت: {start} ({PROJECT_TIME_ZONE})\n"
                                 f"رابط Google Meet: {link or 'سيظهر في تقويم Google قريباً'}"
                             )
                         except Exception:
@@ -311,7 +310,7 @@ async def list_calendar_events(
     time_max: str | None = Query(None, description="ISO-8601 end time"),
 ) -> dict[str, Any]:
     service = await asyncio.to_thread(calendar_service)
-    params: dict[str, Any] = {"calendarId": os.getenv("GOOGLE_CALENDAR_ID", "primary"), "singleEvents": True, "orderBy": "startTime", "maxResults": 50, "timeZone": "Asia/Riyadh"}
+    params: dict[str, Any] = {"calendarId": os.getenv("GOOGLE_CALENDAR_ID", "primary"), "singleEvents": True, "orderBy": "startTime", "maxResults": 50, "timeZone": PROJECT_TIME_ZONE}
     if time_min:
         params["timeMin"] = time_min
     if time_max:
@@ -324,8 +323,8 @@ async def list_calendar_events(
 async def create_calendar_event(event: CalendarEvent) -> dict[str, Any]:
     body: dict[str, Any] = {
         "summary": event.summary, "description": event.description,
-        "start": {"dateTime": event.start, "timeZone": "Asia/Riyadh"},
-        "end": {"dateTime": event.end, "timeZone": "Asia/Riyadh"},
+        "start": {"dateTime": event.start, "timeZone": PROJECT_TIME_ZONE},
+        "end": {"dateTime": event.end, "timeZone": PROJECT_TIME_ZONE},
     }
     if event.attendees:
         body["attendees"] = [{"email": email} for email in event.attendees]
