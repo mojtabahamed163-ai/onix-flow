@@ -164,13 +164,13 @@ def personal_assistant_response(user_text: str) -> dict[str, Any]:
     }
 
 
-async def send_whatsapp(text: str) -> None:
+async def send_whatsapp(text: str, recipient: str | None = None) -> None:
     version = os.getenv("META_GRAPH_API_VERSION", "v20.0")
     phone_number_id = os.getenv("META_PHONE_NUMBER_ID", DEFAULT_META_PHONE_NUMBER_ID)
     url = f"https://graph.facebook.com/{version}/{phone_number_id}/messages"
     payload = {
         "messaging_product": "whatsapp",
-        "to": env("MY_PHONE_NUMBER"),
+        "to": recipient or env("MY_PHONE_NUMBER"),
         "type": "text",
         "text": {"preview_url": False, "body": text[:4096]},
     }
@@ -221,6 +221,9 @@ async def process_incoming_whatsapp(payload: dict[str, Any]) -> None:
                 for message in change.get("value", {}).get("messages", []):
                     if message.get("type") != "text":
                         continue
+                    sender = re.sub(r"\D", "", message.get("from", ""))
+                    if not sender:
+                        continue
                     text = message.get("text", {}).get("body", "").strip()
                     if not text:
                         continue
@@ -241,7 +244,7 @@ async def process_incoming_whatsapp(payload: dict[str, Any]) -> None:
                             reply = "تعذر إنشاء اجتماع Google Meet حالياً. تحقق من صلاحيات Google Calendar ثم حاول مجدداً."
                     else:
                         reply = result["reply"]
-                    await send_whatsapp(reply)
+                    await send_whatsapp(reply, recipient=sender)
     except Exception:
         logger.exception("Failed to process WhatsApp webhook payload")
 
