@@ -31,7 +31,7 @@ GMAIL_SCOPES = [
     "https://www.googleapis.com/auth/calendar",
 ]
 DEFAULT_META_PHONE_NUMBER_ID = "1526420437217924"
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 PROJECT_TIME_ZONE = "Africa/Khartoum"
 
 
@@ -93,6 +93,25 @@ def clean_text(text: str, limit: int = 12000) -> str:
     return re.sub(r"\s+", " ", text).strip()[:limit]
 
 
+def generate_gemini(prompt: str) -> str:
+    """Generate text with the configured model, then retry known stable models."""
+    configured = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    models = list(dict.fromkeys([configured, "gemini-2.5-flash", "gemini-2.0-flash"]))
+    client = genai.Client(api_key=env("GEMINI_API_KEY"))
+    last_error: Exception | None = None
+    for model in models:
+        try:
+            logger.info("Calling Gemini model=%s", model)
+            response = client.models.generate_content(model=model, contents=prompt)
+            text = (response.text or "").strip()
+            logger.info("Gemini response model=%s text=%s", model, text[:4000])
+            return text
+        except Exception as exc:
+            last_error = exc
+            logger.exception("Gemini model failed model=%s; trying fallback", model)
+    raise RuntimeError("All configured Gemini models failed") from last_error
+
+
 def get_message(message_id: str) -> dict[str, Any]:
     return gmail_service().users().messages().get(userId="me", id=message_id, format="full").execute()
 
@@ -121,9 +140,7 @@ important (boolean), summary (string مختصر من 2-4 جمل), reason (string
 اعتبره مهماً إذا كان من عميل حقيقي أو يتطلب رداً أو إجراءً. اعتبره غير مهم إذا كان آلياً أو إعلاناً أو تسويقياً.
 
 From: {sender}\nSubject: {subject}\nDate: {date}\nBody: {body}"""
-    client = genai.Client(api_key=env("GEMINI_API_KEY"))
-    response = client.models.generate_content(model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL), contents=prompt)
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (response.text or "").strip(), flags=re.IGNORECASE)
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", generate_gemini(prompt), flags=re.IGNORECASE)
     try:
         result = json.loads(text)
     except json.JSONDecodeError:
@@ -147,9 +164,7 @@ def personal_assistant_response(user_text: str) -> dict[str, Any]:
 
 رسالة المالك:
 {user_text[:6000]}"""
-    client = genai.Client(api_key=env("GEMINI_API_KEY"))
-    response = client.models.generate_content(model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL), contents=prompt)
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (response.text or "").strip(), flags=re.IGNORECASE)
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", generate_gemini(prompt), flags=re.IGNORECASE)
     try:
         result = json.loads(raw)
     except json.JSONDecodeError:
@@ -176,6 +191,7 @@ async def send_whatsapp(text: str, recipient: str | None = None) -> None:
     }
     async with httpx.AsyncClient(timeout=30) as client:
         response = await client.post(url, headers={"Authorization": f"Bearer {env('META_ACCESS_TOKEN')}"}, json=payload)
+    logger.info("WhatsApp API response status=%s text=%s", response.status_code, response.text[:4000])
     if response.is_error:
         logger.error("WhatsApp API error %s: %s", response.status_code, response.text[:1000])
         response.raise_for_status()
@@ -227,6 +243,7 @@ async def process_incoming_whatsapp(payload: dict[str, Any]) -> None:
                     text = message.get("text", {}).get("body", "").strip()
                     if not text:
                         continue
+                    logger.info("WhatsApp incoming message sender=%s text=%s", sender, text[:4000])
                     result = await asyncio.to_thread(personal_assistant_response, text)
                     if result.get("create_meeting"):
                         try:
@@ -244,6 +261,7 @@ async def process_incoming_whatsapp(payload: dict[str, Any]) -> None:
                             reply = "تعذر إنشاء اجتماع Google Meet حالياً. تحقق من صلاحيات Google Calendar ثم حاول مجدداً."
                     else:
                         reply = result["reply"]
+                    logger.info("WhatsApp Gemini reply recipient=%s text=%s", sender, reply[:4000])
                     await send_whatsapp(reply, recipient=sender)
     except Exception:
         logger.exception("Failed to process WhatsApp webhook payload")
